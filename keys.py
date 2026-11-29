@@ -1,191 +1,322 @@
 
-"""SQLite-backed RSA key store for the JWKS server."""
-
-import base64
+import os
 import sqlite3
+import secrets
 import time
-from contextlib import closing
+import base64
+from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
-DB_FILE = "totally_not_my_privateKeys.db"
+DB_FILE = str(Path(__file__).resolve().parent / "totally_not_my_privateKeys.db")
+
+ENCRYPTION_PREFIX = b"AESGCM1"
+NONCE_SIZE = 12
 
 
-def _b64url_uint(value: int) -> str:
-    """Encode an integer as base64url without padding."""
-    byte_length = (value.bit_length() + 7) // 8
-    raw = value.to_bytes(byte_length, "big")
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+def _get_encryption_key():
+    secret = os.getenv("NOT_MY_KEY")
+
+    if not secret:
+        raise RuntimeError(
+            "NOT_MY_KEY environment variable is not configured."
+        )
+
+    try:
+        key = bytes.fromhex(secret)
+    except ValueError as exc:
+        raise RuntimeError(
+            "NOT_MY_KEY must be a hexadecimal value."
+        ) from exc
+
+    if len(key) != 32:
+        raise RuntimeError(
+            "NOT_MY_KEY must decode to exactly 32 bytes."
+        )
+
+    return key
+
+
+def _encrypt_private_key(private_key_pem):
+    nonce = secrets.token_bytes(NONCE_SIZE)
+
+    encrypted = AESGCM(_get_encryption_key()).encrypt(
+        nonce,
+        private_key_pem,
+        None
+    )
+
+    return ENCRYPTION_PREFIX + nonce + encrypted
+
+
+def _decrypt_private_key(encrypted_data):
+    encrypted_data = bytes(encrypted_data)
+
+    if not encrypted_data.startswith(ENCRYPTION_PREFIX):
+        raise ValueError("Private key is not encrypted.")
+
+    start = len(ENCRYPTION_PREFIX)
+    nonce = encrypted_data[start:start + NONCE_SIZE]
+    ciphertext = encrypted_data[start + NONCE_SIZE:]
+
+    return AESGCM(_get_encryption_key()).decrypt(
+        nonce,
+        ciphertext,
+        None
+    )
+
+
+def _base64url(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 class Key:
-    """Represent an RSA key and its expiration time."""
-
-    def __init__(self, private_key, kid: int, expiry: int):
+    def __init__(self, kid, private_key, expiry):
         self.kid = kid
         self.private_key = private_key
         self.public_key = private_key.public_key()
         self.expiry = expiry
 
-    def is_expired(self) -> bool:
-        """Return True if the key has expired."""
-        return time.time() >= self.expiry
+    @property
+    def exp(self):
+        return self.expiry
 
-    def to_jwk(self) -> dict:
-        """Return the public key in JSON Web Key format."""
-        numbers = self.public_key.public_numbers()
-        return {
-            "kty": "RSA",
-            "use": "sig",
-            "alg": "RS256",
-            "kid": str(self.kid),
-            "n": _b64url_uint(numbers.n),
-            "e": _b64url_uint(numbers.e),
-        }
+    @property
+    def key(self):
+        return self.private_key
 
+    def is_expired(self):
+        return self.expiry <= int(time.time())
 
-class KeyStore:
-    """Store and retrieve RSA private keys using SQLite."""
-
-    def __init__(self, db_path: str = DB_FILE):
-        self.db_path = db_path
-        self._initialize_database()
-
-    def _connect(self):
-        """Open a connection to the SQLite database."""
-        return sqlite3.connect(self.db_path)
-
-    def _initialize_database(self):
-        """Create the required table and ensure both key types exist."""
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS keys(
-                        kid INTEGER PRIMARY KEY AUTOINCREMENT,
-                        key BLOB NOT NULL,
-                        exp INTEGER NOT NULL
-                    )
-                    """
-                )
-
-        # Keep at least one expired key and one unexpired key available.
-        if self._get_key(expired=False) is None:
-            self._save_key(expires_in_seconds=3600)
-
-        if self._get_key(expired=True) is None:
-            self._save_key(expires_in_seconds=-3600)
-
-    def _save_key(self, expires_in_seconds: int) -> Key:
-        """Generate an RSA key and save its PEM representation."""
-        private_key = rsa.generate_private_key(
-            public_exponent=65537,
-            key_size=2048,
-        )
-        expiry = int(time.time()) + expires_in_seconds
-
-        private_pem = private_key.private_bytes(
+    def private_key_pem(self):
+        return self.private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
 
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    "INSERT INTO keys (key, exp) VALUES (?, ?)",
-                    (sqlite3.Binary(private_pem), expiry),
+    def to_jwk(self):
+        public_numbers = self.public_key.public_numbers()
+
+        modulus = public_numbers.n.to_bytes(
+            (public_numbers.n.bit_length() + 7) // 8,
+            "big"
+        )
+
+        exponent = public_numbers.e.to_bytes(
+            (public_numbers.e.bit_length() + 7) // 8,
+            "big"
+        )
+
+        return {
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": str(self.kid),
+            "n": _base64url(modulus),
+            "e": _base64url(exponent),
+        }
+
+
+class KeyStore:
+    def __init__(self, db_path=None, db_file=None):
+        self.db_path = db_path or db_file or DB_FILE
+        self._initialize_database()
+
+    def _connect(self):
+        return sqlite3.connect(self.db_path)
+
+    def _initialize_database(self):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS keys (
+                    kid INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key BLOB NOT NULL,
+                    exp INTEGER NOT NULL
                 )
-                kid = cursor.lastrowid
+            """)
 
-        return Key(private_key, kid, expiry)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    email TEXT UNIQUE,
+                    date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_login TIMESTAMP
+                )
+            """)
 
-    def _get_key(self, expired: bool) -> Key | None:
-        """Retrieve one expired or unexpired key from the database."""
-        comparison = "<=" if expired else ">"
-        now = int(time.time())
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS auth_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_ip TEXT NOT NULL,
+                    request_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    user_id INTEGER,
+                    FOREIGN KEY(user_id) REFERENCES users(id)
+                )
+            """)
 
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                f"""
-                SELECT kid, key, exp
-                FROM keys
-                WHERE exp {comparison} ?
-                ORDER BY kid DESC
-                LIMIT 1
-                """,
-                (now,),
-            ).fetchone()
+            # Encrypt any existing private keys that are still plaintext.
+            cursor.execute("SELECT kid, key FROM keys")
+            existing_keys = cursor.fetchall()
 
-        if row is None:
-            return None
+            for kid, stored_key in existing_keys:
+                stored_key = bytes(stored_key)
 
-        kid, private_pem, expiry = row
-        private_key = serialization.load_pem_private_key(
-            bytes(private_pem),
-            password=None,
+                if not stored_key.startswith(ENCRYPTION_PREFIX):
+                    encrypted = _encrypt_private_key(stored_key)
+
+                    cursor.execute(
+                        "UPDATE keys SET key = ? WHERE kid = ?",
+                        (encrypted, kid),
+                    )
+
+            # Ensure at least one valid key exists.
+            cursor.execute(
+                "SELECT COUNT(*) FROM keys WHERE exp > ?",
+                (int(time.time()),),
+            )
+
+            if cursor.fetchone()[0] == 0:
+                self._save_key(3600)
+
+            # Ensure at least one expired key exists.
+            cursor.execute(
+                "SELECT COUNT(*) FROM keys WHERE exp <= ?",
+                (int(time.time()),),
+            )
+
+            if cursor.fetchone()[0] == 0:
+                self._save_key(-3600)
+
+            conn.commit()
+
+    def _save_key(self, lifetime):
+        """
+        Generate, encrypt, and save an RSA private key.
+
+        lifetime is the number of seconds until expiration.
+        A negative lifetime creates an already-expired key.
+        """
+        expiry = int(time.time()) + lifetime
+
+        private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=2048,
         )
-        return Key(private_key, kid, expiry)
 
-    @property
-    def valid_key(self) -> Key:
-        """Return a valid key, generating one if necessary."""
-        key = self._get_key(expired=False)
-        if key is None:
-            key = self._save_key(expires_in_seconds=3600)
+        key = Key(
+            kid=None,
+            private_key=private_key,
+            expiry=expiry,
+        )
+
+        encrypted_pem = _encrypt_private_key(
+            key.private_key_pem()
+        )
+
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute(
+                "INSERT INTO keys (key, exp) VALUES (?, ?)",
+                (encrypted_pem, expiry),
+            )
+
+            key.kid = cursor.lastrowid
+            conn.commit()
+
         return key
 
-    @property
-    def expired_key(self) -> Key:
-        """Return an expired key, generating one if necessary."""
-        key = self._get_key(expired=True)
-        if key is None:
-            key = self._save_key(expires_in_seconds=-3600)
-        return key
+    def _load_key(self, kid, encrypted_data, expiry):
+        private_pem = _decrypt_private_key(encrypted_data)
 
-    def get_by_kid(self, kid: int) -> Key | None:
-        """Retrieve a key by its database ID."""
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT kid, key, exp FROM keys WHERE kid = ?",
-                (kid,),
-            ).fetchone()
-
-        if row is None:
-            return None
-
-        key_id, private_pem, expiry = row
         private_key = serialization.load_pem_private_key(
-            bytes(private_pem),
+            private_pem,
             password=None,
         )
-        return Key(private_key, key_id, expiry)
 
-    def unexpired_keys(self) -> list[Key]:
-        """Return all keys that have not expired."""
-        now = int(time.time())
+        return Key(
+            kid=kid,
+            private_key=private_key,
+            expiry=expiry,
+        )
 
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
+    @property
+    def valid_key(self):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute("""
                 SELECT kid, key, exp
                 FROM keys
                 WHERE exp > ?
-                ORDER BY kid
-                """,
-                (now,),
-            ).fetchall()
+                ORDER BY exp DESC
+                LIMIT 1
+            """, (int(time.time()),))
+
+            row = cursor.fetchone()
+
+        if row is None:
+            return self._save_key(3600)
+
+        return self._load_key(row[0], row[1], row[2])
+
+    @property
+    def expired_key(self):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                SELECT kid, key, exp
+                FROM keys
+                WHERE exp <= ?
+                ORDER BY exp ASC
+                LIMIT 1
+            """, (int(time.time()),))
+
+            row = cursor.fetchone()
+
+        if row is None:
+            return self._save_key(-3600)
+
+        return self._load_key(row[0], row[1], row[2])
+
+    def get_by_kid(self, kid):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute(
+                "SELECT kid, key, exp FROM keys WHERE kid = ?",
+                (kid,),
+            )
+
+            row = cursor.fetchone()
+
+        if row is None:
+            return None
+
+        return self._load_key(row[0], row[1], row[2])
+
+    def unexpired_keys(self):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                SELECT kid, key, exp
+                FROM keys
+                WHERE exp > ?
+            """, (int(time.time()),))
+
+            rows = cursor.fetchall()
 
         return [
-            Key(
-                serialization.load_pem_private_key(
-                    bytes(pem),
-                    password=None,
-                ),
-                kid,
-                expiry,
-            )
-            for kid, pem, expiry in rows
+            self._load_key(row[0], row[1], row[2])
+            for row in rows
         ]
